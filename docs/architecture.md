@@ -21,6 +21,17 @@ Power is also layered — 48 V pack → dedicated 12 V and 5 V buck rails — se
 
 ---
 
+## UniAD Migration (Current)
+
+- Canonical deployment runtime is `clart` (not `sunnypilot`) for this migration stage.
+- Planner boundary is frozen in `scripts/autonomy_interfaces.py`.
+- `scripts/e2e_autonomy.py` now supports UniAD-style planner operation in `shadow`, `hybrid`, and `primary` modes.
+- `scripts/e2e_autonomy.py` uses UniAD occupancy/trajectory risk as default hazard source (`--hazard-source uniad`), with YOLO optional.
+- Deterministic safety (`SafetySupervisor`, firmware watchdogs, e-stop behavior) remains final authority.
+- KPI contract for stop/turn/GPS/lane/latency is defined in `docs/uniad_kpi_contract.json`.
+
+---
+
 ## Repo shape
 
 ### Today
@@ -32,6 +43,7 @@ cart-fsd/
 ├── scripts/
 │   ├── ps5_controller_test.py     # read-only DualSense visualizer
 │   ├── ps5_drive.py               # drive the cart from the DualSense
+│   ├── e2e_autonomy.py            # stereo+GPS end-to-end trajectory runner + safety gating
 │   ├── camera_view.py             # live 4-cam grid
 │   └── sensor_test.py             # GPS + (future) IMU monitor
 ├── sketches/

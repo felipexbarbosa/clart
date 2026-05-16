@@ -1,0 +1,24 @@
+{
+  "latency": {
+    "loop_p95_ms_max": 80.0,
+    "planner_p95_ms_max": 70.0
+  },
+  "stopping": {
+    "obstacle_trigger_m": 2.0,
+    "trigger_brake_recall_min": 0.95
+  },
+  "turning": {
+    "turn_trigger_deg": 15.0,
+    "heading_to_steer_agreement_min": 0.9
+  },
+  "gps": {
+    "heading_error_p95_deg_max": 25.0,
+    "route_progress_min": 0.98
+  },
+  "lane_centering": {
+    "confidence_min": 0.35,
+    "offset_mae_max": 0.18,
+    "offset_p95_max": 0.35,
+    "min_samples": 200
+  }
+}
