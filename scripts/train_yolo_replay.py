@@ -8,7 +8,7 @@ Pipeline:
 3) Fine-tune a YOLO model on that dataset.
 4) Export ONNX for runtime use in scripts/e2e_autonomy.py.
 
-Default videos target the drive-download folder adjacent to this repo.
+Default videos target the golf-cart data root (Drive sync or drive-download).
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import random
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+from golfcart_data import replay_videos, resolve_data_root
 
 import cv2
 import yaml
@@ -45,19 +47,21 @@ class FrameLabel:
 
 def parse_args() -> argparse.Namespace:
     project_root = Path(__file__).resolve().parent.parent
-    default_drive = project_root.parent / "drive-download"
+    data_root = resolve_data_root()
+    default_videos = list(replay_videos(data_root).values())
     ap = argparse.ArgumentParser(description=__doc__)
 
+    ap.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="Golf-cart dataset directory (default: drive-download, then golfcart-drive, then latest Caddy session).",
+    )
     ap.add_argument(
         "--videos",
         nargs="+",
         type=Path,
-        default=[
-            default_drive / "front-wide.mp4",
-            default_drive / "front-narrow.mp4",
-            default_drive / "cross-left.mp4",
-            default_drive / "cross-right.mp4",
-        ],
+        default=default_videos,
         help="Replay videos used for frame extraction.",
     )
     ap.add_argument("--workspace", type=Path, default=project_root / "artifacts" / "yolo_replay")
@@ -76,7 +80,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--val-ratio", type=float, default=0.15)
     ap.add_argument("--export-onnx", action="store_true")
 
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.data_root is not None:
+        args.videos = list(replay_videos(args.data_root).values())
+    return args
 
 
 def resolve_device(device_arg: str) -> str:

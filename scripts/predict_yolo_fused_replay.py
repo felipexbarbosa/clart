@@ -21,15 +21,22 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from golfcart_data import replay_videos, resolve_data_root
+
 
 def parse_args() -> argparse.Namespace:
-    root = Path(__file__).resolve().parent.parent
-    drive = root.parent / "drive-download"
+    videos = replay_videos()
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--front-wide", type=Path, default=drive / "front-wide.mp4")
-    ap.add_argument("--front-narrow", type=Path, default=drive / "front-narrow.mp4")
-    ap.add_argument("--left", type=Path, default=drive / "cross-left.mp4")
-    ap.add_argument("--right", type=Path, default=drive / "cross-right.mp4")
+    ap.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="Golf-cart dataset directory (default: drive-download, then golfcart-drive, then latest Caddy session).",
+    )
+    ap.add_argument("--front-wide", type=Path, default=videos.get("front_wide"))
+    ap.add_argument("--front-narrow", type=Path, default=videos.get("front_narrow"))
+    ap.add_argument("--left", type=Path, default=videos.get("cross_left"))
+    ap.add_argument("--right", type=Path, default=videos.get("cross_right"))
     ap.add_argument("--model", default="yolo11n.pt", help="Pretrained YOLO model path/name.")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--iou", type=float, default=0.45)
@@ -62,8 +69,16 @@ def parse_args() -> argparse.Namespace:
         default=28,
         help="Frames to hold STOP once triggered.",
     )
+    root = Path(__file__).resolve().parent.parent
     ap.add_argument("--output-dir", type=Path, default=root / "artifacts" / "yolo_pretrained_fused")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.data_root is not None:
+        v = replay_videos(args.data_root)
+        args.front_wide = v["front_wide"]
+        args.front_narrow = v["front_narrow"]
+        args.left = v["cross_left"]
+        args.right = v["cross_right"]
+    return args
 
 
 def open_video(path: Path) -> cv2.VideoCapture:

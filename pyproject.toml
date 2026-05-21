@@ -14,5 +14,6 @@ dependencies = [
     "pygame>=2.6.1",
     "pynmea2>=1.19.0",
     "pyserial>=3.5",
+    "transformers>=5.8.1",
     "ultralytics>=8.4.51",
 ]

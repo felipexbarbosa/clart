@@ -63,6 +63,7 @@ from limits import (
     STEERING_MAX_DEG,
     STEERING_MIN_DEG,
     effective_gas_cap,
+    motor_turns_to_steering_deg,
     steering_deg_to_motor_turns,
 )
 
@@ -119,6 +120,20 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     y = math.sin(dl) * math.cos(p2)
     x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
     return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def latlon_to_local_xy_m(lat0: float, lon0: float, lat: float, lon: float) -> tuple[float, float]:
+    """
+    Equirectangular local tangent-plane approximation in meters.
+    Returns (x_east_m, y_north_m) relative to (lat0, lon0).
+    """
+    r = 6371000.0
+    dlat = math.radians(lat - lat0)
+    dlon = math.radians(lon - lon0)
+    mean_lat = math.radians((lat + lat0) * 0.5)
+    x = dlon * math.cos(mean_lat) * r
+    y = dlat * r
+    return x, y
 
 
 @dataclass
@@ -210,15 +225,31 @@ class _ReplayAnchor:
     lon: float
 
 
-class ReplayGps:
-    """Replays interpolated GPS fixes from drive-download style gps.json anchors."""
-
-    def __init__(self, gps_json_path: Path, replay_rate: float = 1.0):
-        with gps_json_path.open() as f:
+def _load_gps_anchors(gps_path: Path) -> list[_ReplayAnchor]:
+    """Load GPS anchors from ``gps.json`` (anchor list) or ``gps.jsonl`` (stream rows)."""
+    anchors: list[_ReplayAnchor] = []
+    if gps_path.suffix.lower() == ".jsonl":
+        with gps_path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                schema = str(row.get("_schema", ""))
+                if schema.startswith("caddy.") and "lat" not in row and "lat_deg" not in row:
+                    continue
+                lat = row.get("lat_deg", row.get("lat"))
+                lon = row.get("lon_deg", row.get("lon"))
+                rel_t = row.get("rel_t")
+                if lat is None or lon is None or rel_t is None:
+                    continue
+                anchors.append(
+                    _ReplayAnchor(rel_t=float(rel_t), lat=float(lat), lon=float(lon))
+                )
+    else:
+        with gps_path.open(encoding="utf-8") as f:
             data = json.load(f)
-        raw = data.get("anchors", [])
-        anchors: list[_ReplayAnchor] = []
-        for row in raw:
+        for row in data.get("anchors", []):
             try:
                 anchors.append(
                     _ReplayAnchor(
@@ -229,6 +260,15 @@ class ReplayGps:
                 )
             except Exception:
                 continue
+    anchors.sort(key=lambda a: a.rel_t)
+    return anchors
+
+
+class ReplayGps:
+    """Replays interpolated GPS fixes from gps.json anchors or gps.jsonl streams."""
+
+    def __init__(self, gps_json_path: Path, replay_rate: float = 1.0):
+        anchors = _load_gps_anchors(gps_json_path)
         if len(anchors) < 2:
             raise ValueError(f"gps replay file has insufficient anchors: {gps_json_path}")
         self.anchors = anchors
@@ -371,6 +411,11 @@ STEERING_WATCHDOG_S = 0.30
 TRAP_VEL_MAX = 8.0
 TRAP_ACCEL_MAX = 15.0
 TRAP_DECEL_MAX = 15.0
+# Steering current-headroom blend borrowed from pi-drive PS5 steering path.
+STEER_CURRENT_BLEND_MIN = 0.45
+STEER_CURRENT_HARD_CAP_A = 80.0
+STICK_DLX_REF = 10.0
+VEL_CMD_ACCEL_REF = 120.0
 
 
 class PedalLink:
@@ -474,6 +519,23 @@ def _odrive_cfg(obj: object) -> object:
     return obj
 
 
+def _motor_amp_limits(axis: object) -> tuple[float | None, float | None]:
+    """Return ``(current_soft_max, current_hard_max)`` in amps when available."""
+    motor = getattr(axis, "motor", None)
+    if motor is None or not hasattr(motor, "config"):
+        return None, None
+    motor_cfg = motor.config
+    if hasattr(motor_cfg, "current_soft_max") and hasattr(motor_cfg, "current_hard_max"):
+        return float(motor_cfg.current_soft_max), float(motor_cfg.current_hard_max)
+    return None, None
+
+
+def _set_motor_current_soft_max(axis: object, value: float) -> None:
+    motor = getattr(axis, "motor", None)
+    if motor is not None and hasattr(motor, "config") and hasattr(motor.config, "current_soft_max"):
+        motor.config.current_soft_max = value
+
+
 class SteeringLink:
     """Minimal ODrive steering wrapper in POSITION + TRAP_TRAJ mode."""
 
@@ -488,6 +550,10 @@ class SteeringLink:
         self._watchdog_available = False
         self._AxisState = None
         self._InputMode = None
+        self._saved_current_soft: float | None = None
+        self._saved_current_hard: float | None = None
+        self._prev_target_motor = 0.0
+        self._prev_vel_cmd_motor = 0.0
 
         if dry_run:
             print("[steering] dry-run: ODrive disabled.")
@@ -516,6 +582,15 @@ class SteeringLink:
         trap_cfg.vel_limit = TRAP_VEL_MAX
         trap_cfg.accel_limit = TRAP_ACCEL_MAX
         trap_cfg.decel_limit = TRAP_DECEL_MAX
+        self._saved_current_soft, self._saved_current_hard = _motor_amp_limits(self.axis)
+        if self._saved_current_soft is not None and self._saved_current_hard is not None:
+            print(
+                "[steering] motor current_soft_max="
+                f"{self._saved_current_soft:.2f}A current_hard_max={self._saved_current_hard:.2f}A "
+                "(dynamic steering torque headroom enabled)"
+            )
+        else:
+            print("[steering] motor amp limits unavailable; dynamic steering torque headroom disabled")
 
         self.axis.requested_state = AxisState.CLOSED_LOOP_CONTROL
         time.sleep(0.35)
@@ -533,6 +608,52 @@ class SteeringLink:
         if self._watchdog_available and hasattr(self._axis_cfg, "watchdog_timeout"):
             self._axis_cfg.watchdog_timeout = STEERING_WATCHDOG_S
 
+    def column_deg_estimate(self) -> float:
+        """Column angle estimate relative to startup, from ODrive encoder."""
+        if self.dry_run or self.axis is None:
+            return 0.0
+        return float(motor_turns_to_steering_deg(self.axis.pos_estimate - self.start_pos))
+
+    def _apply_dynamic_current(self, demand: float) -> None:
+        """
+        Raise current_soft_max toward current_hard_max when steering demand spikes.
+
+        This follows the pi-drive actuation strategy so the wheel tracks turn-in
+        commands under higher tire-load without permanently increasing current.
+        """
+        if self.dry_run or self.axis is None:
+            return
+        if self._saved_current_soft is None or self._saved_current_hard is None:
+            return
+        demand = clamp(float(demand), 0.0, 1.0)
+        soft0 = self._saved_current_soft
+        hard = min(self._saved_current_hard, STEER_CURRENT_HARD_CAP_A)
+        if hard <= soft0 * 1.01:
+            return
+        span = hard - soft0
+        headroom = STEER_CURRENT_BLEND_MIN + (1.0 - STEER_CURRENT_BLEND_MIN) * demand
+        target_soft = soft0 + span * headroom
+        target_soft = min(hard, max(soft0, target_soft))
+        try:
+            _set_motor_current_soft_max(self.axis, target_soft)
+        except Exception:
+            pass
+
+    def _current_demand(
+        self,
+        lx: float,
+        dlx_dt: float,
+        vel_cmd_motor: float,
+        prev_vel_cmd_motor: float,
+        dt_s: float,
+    ) -> float:
+        a = abs(lx)
+        b = min(1.0, abs(dlx_dt) / STICK_DLX_REF)
+        c = 0.0
+        if dt_s > 1e-6:
+            c = min(1.0, abs(vel_cmd_motor - prev_vel_cmd_motor) / dt_s / VEL_CMD_ACCEL_REF)
+        return max(a, 0.55 * b + 0.55 * c)
+
     def command_deg(
         self,
         column_deg: float,
@@ -540,16 +661,29 @@ class SteeringLink:
         dlx_dt: float = 0.0,
         dt_s: float = 0.05,
     ) -> None:
-        del lx, dlx_dt, dt_s
         if self.dry_run or self.axis is None:
             return
-        target = self.start_pos + steering_deg_to_motor_turns(column_deg)
+        column_deg = clamp(column_deg, STEERING_MIN_DEG, STEERING_MAX_DEG)
+        target_motor = steering_deg_to_motor_turns(column_deg)
+        vel_cmd_motor = (target_motor - self._prev_target_motor) / max(dt_s, 1e-6)
+        self._prev_target_motor = target_motor
+
+        target = self.start_pos + target_motor
         self.axis.controller.input_pos = target
         if self._watchdog_enabled:
             try:
                 self.axis.watchdog_feed()
             except Exception:
                 pass
+        demand = self._current_demand(
+            lx=lx,
+            dlx_dt=dlx_dt,
+            vel_cmd_motor=vel_cmd_motor,
+            prev_vel_cmd_motor=self._prev_vel_cmd_motor,
+            dt_s=dt_s,
+        )
+        self._prev_vel_cmd_motor = vel_cmd_motor
+        self._apply_dynamic_current(demand)
 
     def arm_watchdog(self) -> None:
         if self.dry_run or self.axis is None or not self._watchdog_available:
@@ -571,6 +705,8 @@ class SteeringLink:
         try:
             self.axis.controller.input_pos = self.start_pos
             time.sleep(0.2)
+            if self._saved_current_soft is not None:
+                _set_motor_current_soft_max(self.axis, self._saved_current_soft)
             self.axis.controller.config.input_mode = self._InputMode.PASSTHROUGH
             self.axis.requested_state = self._AxisState.IDLE
         except Exception as e:
@@ -689,6 +825,38 @@ class WaypointManager:
             snap_window=snap_window,
         )
 
+    @classmethod
+    def from_gps_jsonl(
+        cls,
+        path: Path,
+        arrive_radius_m: float,
+        min_spacing_m: float = 3.0,
+        lookahead_points: int = 10,
+        snap_window: int = 220,
+    ) -> "WaypointManager":
+        anchors = _load_gps_anchors(path)
+        if len(anchors) < 2:
+            raise ValueError(f"gps jsonl has insufficient points: {path}")
+        points: list[tuple[float, float]] = [(anchors[0].lat, anchors[0].lon)]
+        since_last = 0.0
+        for i in range(1, len(anchors)):
+            a = anchors[i - 1]
+            b = anchors[i]
+            since_last += haversine_m(a.lat, a.lon, b.lat, b.lon)
+            if since_last >= min_spacing_m:
+                points.append((b.lat, b.lon))
+                since_last = 0.0
+        last = anchors[-1]
+        if points[-1] != (last.lat, last.lon):
+            points.append((last.lat, last.lon))
+        print(f"[route] built {len(points)} waypoints from {path.name}")
+        return cls(
+            points,
+            arrive_radius_m=arrive_radius_m,
+            lookahead_points=lookahead_points,
+            snap_window=snap_window,
+        )
+
     @property
     def done(self) -> bool:
         return self.idx >= len(self.waypoints)
@@ -736,6 +904,28 @@ class WaypointManager:
         goal_bearing = bearing_deg(fix.lat, fix.lon, goal_lat, goal_lon)
         heading_error = wrap_angle_deg(goal_bearing - fix.course_deg)
         return dist, heading_error, False
+
+    def lateral_metrics(self, fix: GpsFix) -> tuple[float, float]:
+        """
+        Returns:
+            (cross_track_error_m, route_segment_heading_deg)
+
+        cross_track_error_m is signed relative to route segment direction:
+          + positive: ego is left of route segment (needs right steer)
+          - negative: ego is right of route segment (needs left steer)
+        """
+        n = len(self.waypoints)
+        if n < 2:
+            return 0.0, fix.course_deg
+        seg_idx = min(max(self.idx, 0), n - 2)
+        lat0, lon0 = self.waypoints[seg_idx]
+        lat1, lon1 = self.waypoints[seg_idx + 1]
+        sx, sy = latlon_to_local_xy_m(lat0, lon0, lat1, lon1)
+        ex, ey = latlon_to_local_xy_m(lat0, lon0, fix.lat, fix.lon)
+        seg_len = max(1e-3, math.hypot(sx, sy))
+        cross_track = (sx * ey - sy * ex) / seg_len
+        seg_heading = bearing_deg(lat0, lon0, lat1, lon1)
+        return cross_track, seg_heading
 
 
 class StereoDepth:
@@ -1071,6 +1261,73 @@ class SunnypilotLaneCentering:
         heading_ff = self.heading_ff_gain * clamp(heading_error_deg / 35.0, -1.0, 1.0)
         correction = clamp(pid + heading_ff, -self.max_correction, self.max_correction)
         return correction, True
+
+
+class RouteStanleyController:
+    """
+    Route-first Stanley-style lateral controller.
+
+    Uses route heading error + signed cross-track error to generate a steer
+    correction independent of camera lane quality.
+    """
+
+    def __init__(
+        self,
+        k_heading: float,
+        k_cross_track: float,
+        max_cross_track_m: float,
+        soft_speed_mps: float,
+        deadband_m: float,
+        max_correction: float,
+        lowpass_tau_s: float,
+    ):
+        self.k_heading = max(0.0, k_heading)
+        self.k_cross_track = max(0.0, k_cross_track)
+        self.max_cross_track_m = max(0.1, max_cross_track_m)
+        self.soft_speed_mps = max(0.1, soft_speed_mps)
+        self.deadband_m = max(0.0, deadband_m)
+        self.max_correction = max(0.05, max_correction)
+        self.lowpass_tau_s = max(0.01, lowpass_tau_s)
+        self._prev = 0.0
+        self._has_prev = False
+
+    def reset(self) -> None:
+        self._prev = 0.0
+        self._has_prev = False
+
+    def update(
+        self,
+        heading_error_deg: float,
+        cross_track_error_m: float,
+        speed_mps: float,
+        dt_s: float,
+        route_done: bool,
+    ) -> tuple[float, bool]:
+        if route_done:
+            self.reset()
+            return 0.0, False
+
+        v = max(0.0, speed_mps)
+        dt = max(1e-3, dt_s)
+        cte = clamp(cross_track_error_m, -self.max_cross_track_m, self.max_cross_track_m)
+        if abs(cte) < self.deadband_m:
+            cte = 0.0
+
+        heading_term = self.k_heading * clamp(heading_error_deg / 45.0, -1.0, 1.0)
+        # Positive crosstrack means ego is left of route -> steer right (negative in our sign convention).
+        cte_term_rad = math.atan2(-self.k_cross_track * cte, v + self.soft_speed_mps)
+        cte_term = clamp(math.degrees(cte_term_rad) / 35.0, -1.0, 1.0)
+        target = clamp(heading_term + cte_term, -self.max_correction, self.max_correction)
+
+        if not self._has_prev:
+            self._prev = target
+            self._has_prev = True
+            return target, True
+
+        alpha = 1.0 - math.exp(-dt / self.lowpass_tau_s)
+        out = (1.0 - alpha) * self._prev + alpha * target
+        self._prev = out
+        return out, True
 
 
 @dataclass
@@ -1500,7 +1757,19 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--gps-port", default=None, help="NMEA serial port (e.g. /dev/ttyUSB0).")
     ap.add_argument("--gps-baud", type=int, default=115200, help="GPS/NMEA serial baud.")
-    ap.add_argument("--replay-gps-json", type=Path, default=None, help="gps.json replay source (drive-download).")
+    ap.add_argument("--replay-gps-json", type=Path, default=None, help="gps.json or gps.jsonl replay source.")
+    ap.add_argument(
+        "--auto-caddy",
+        action="store_true",
+        help="Load latest Caddy-Training-Data session (videos, gps.jsonl, RealSense depth, ego/control).",
+    )
+    ap.add_argument("--caddy-session", type=Path, default=None, help="Caddy-Training-Data-* directory override.")
+    ap.add_argument(
+        "--use-realsense-depth",
+        action="store_true",
+        help="Replay Intel RealSense depth for obstacle ranging + BEV (implies --no-stereo).",
+    )
+    ap.add_argument("--bev-inset", action="store_true", help="Draw depth-BEV inset on debug/overlay video.")
     ap.add_argument("--replay-ego-jsonl", type=Path, default=None, help="ego.jsonl replay source with yaw-rate/curvature/speed.")
     ap.add_argument("--replay-control-jsonl", type=Path, default=None, help="control.jsonl replay source with steering/gas/brake telemetry.")
     ap.add_argument("--auto-load-replay-signals", action="store_true", help="Auto-load ego/control jsonl next to --replay-gps-json when present.")
@@ -1555,6 +1824,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--uniad-occupancy-stop-risk", type=float, default=0.70, help="Risk threshold for occupancy-based hazard stop.")
     ap.add_argument("--uniad-occupancy-emergency-risk", type=float, default=0.86, help="Emergency occupancy risk threshold.")
     ap.add_argument("--uniad-min-ttc-s", type=float, default=2.0, help="Min time-to-collision before emergency braking.")
+    ap.add_argument("--uniad-motion-occupancy-radius-m", type=float, default=0.9, help="Radius used when rasterizing motion forecasts into occupancy.")
+    ap.add_argument("--uniad-motion-occupancy-risk", type=float, default=0.74, help="Risk assigned to motion-derived occupancy cells.")
     ap.add_argument(
         "--jetson-opt",
         action="store_true",
@@ -1597,7 +1868,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--obstacle-caution-m", type=float, default=4.0, help="Depth threshold for slowing.")
     ap.add_argument(
         "--lane-controller",
-        choices=("blend", "sunnypilot"),
+        choices=("blend", "sunnypilot", "route_stanley"),
         default="sunnypilot",
         help="Lane-centering controller mode.",
     )
@@ -1627,6 +1898,54 @@ def parse_args() -> argparse.Namespace:
         default=0.25,
         help="Route steering weight when heading error gate is active (0..1).",
     )
+    ap.add_argument(
+        "--route-stanley-k-heading",
+        type=float,
+        default=0.75,
+        help="Heading-error gain for route_stanley controller.",
+    )
+    ap.add_argument(
+        "--route-stanley-k-cross-track",
+        type=float,
+        default=1.40,
+        help="Cross-track gain for route_stanley controller.",
+    )
+    ap.add_argument(
+        "--route-stanley-max-cross-track-m",
+        type=float,
+        default=3.0,
+        help="Clamp cross-track error magnitude used by route_stanley.",
+    )
+    ap.add_argument(
+        "--route-stanley-soft-speed-mps",
+        type=float,
+        default=0.7,
+        help="Soft speed in denominator for Stanley cross-track term.",
+    )
+    ap.add_argument(
+        "--route-stanley-deadband-m",
+        type=float,
+        default=0.10,
+        help="Cross-track deadband in meters.",
+    )
+    ap.add_argument(
+        "--route-stanley-max-correction",
+        type=float,
+        default=0.60,
+        help="Max normalized steer correction from route_stanley.",
+    )
+    ap.add_argument(
+        "--route-stanley-lowpass-tau-s",
+        type=float,
+        default=0.35,
+        help="Low-pass smoothing time constant for route_stanley output.",
+    )
+    ap.add_argument(
+        "--route-stanley-policy-weight",
+        type=float,
+        default=0.20,
+        help="Weight kept from base policy when route_stanley is active (0..1).",
+    )
 
     ap.add_argument("--max-speed-mps", type=float, default=4.0, help="Planner speed ceiling (~9 mph default).")
     ap.add_argument(
@@ -1638,6 +1957,30 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--hz", type=float, default=20.0, help="Control loop frequency.")
     ap.add_argument("--steer-rate-limit-deg-s", type=float, default=45.0, help="Steering command slew-rate limit in deg/s.")
     ap.add_argument("--steer-filter-tau-s", type=float, default=0.28, help="Low-pass time constant for steering command smoothing.")
+    ap.add_argument(
+        "--steer-actuation-source",
+        choices=("off", "auto", "replay", "odrive"),
+        default="auto",
+        help="Steering measurement source used for command tracking compensation.",
+    )
+    ap.add_argument(
+        "--steer-actuation-kp",
+        type=float,
+        default=0.10,
+        help="Proportional gain for steering command-vs-measured tracking compensation.",
+    )
+    ap.add_argument(
+        "--steer-actuation-deadband-deg",
+        type=float,
+        default=2.0,
+        help="Ignore steering tracking error magnitudes below this threshold.",
+    )
+    ap.add_argument(
+        "--steer-actuation-max-corr-deg",
+        type=float,
+        default=12.0,
+        help="Clamp for steering tracking compensation in degrees.",
+    )
     ap.add_argument("--max-runtime-s", type=float, default=0.0, help="Optional stop after this many seconds.")
     ap.add_argument("--telemetry-log", type=Path, default=None, help="Optional JSONL telemetry path for KPI benchmarking.")
     ap.add_argument("--telemetry-flush-interval-s", type=float, default=1.0, help="Telemetry flush interval in seconds.")
@@ -1654,23 +1997,64 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+
+    try:
+        from golfcart_data import (
+            apply_caddy_defaults_to_args,
+            is_caddy_session,
+            replay_gps_path,
+            resolve_caddy_session,
+            resolve_data_root,
+        )
+        from realsense_depth_replay import RealSenseDepthReplay
+    except ImportError:
+        apply_caddy_defaults_to_args = None
+        is_caddy_session = None
+        replay_gps_path = None
+        resolve_data_root = None
+        resolve_caddy_session = None
+        RealSenseDepthReplay = None
+
+    if args.auto_caddy and apply_caddy_defaults_to_args is not None:
+        apply_caddy_defaults_to_args(args)
+        args.auto_load_replay_signals = True
+        args.use_realsense_depth = True
+        args.bev_inset = True
+        args.no_stereo = True
+        print("[caddy] auto-loaded session paths")
+
+    if args.use_realsense_depth:
+        args.no_stereo = True
+
     if args.waypoints is None and args.map_route_json is None:
-        raise SystemExit("pass --waypoints or --map-route-json")
-    route = (
-        WaypointManager.from_map_route_json(
+        gps_route: Path | None = None
+        if args.replay_gps_json is not None:
+            gps_route = args.replay_gps_json
+        elif args.auto_caddy and replay_gps_path is not None:
+            gps_route = replay_gps_path(args.caddy_session)
+        if gps_route is not None and gps_route.suffix.lower() == ".jsonl":
+            route = WaypointManager.from_gps_jsonl(
+                gps_route,
+                arrive_radius_m=args.arrive_radius_m,
+                lookahead_points=args.route_lookahead_points,
+                snap_window=args.route_snap_window,
+            )
+        else:
+            raise SystemExit("pass --waypoints, --map-route-json, or --auto-caddy with gps.jsonl")
+    elif args.map_route_json is not None:
+        route = WaypointManager.from_map_route_json(
             args.map_route_json,
             arrive_radius_m=args.arrive_radius_m,
             lookahead_points=args.route_lookahead_points,
             snap_window=args.route_snap_window,
         )
-        if args.map_route_json is not None
-        else WaypointManager.from_csv(
+    else:
+        route = WaypointManager.from_csv(
             args.waypoints,
             arrive_radius_m=args.arrive_radius_m,
             lookahead_points=args.route_lookahead_points,
             snap_window=args.route_snap_window,
         )
-    )
 
     replay_gps: ReplayGps | None = None
     replay_ego: JsonlReplaySeries | None = None
@@ -1718,6 +2102,17 @@ def main() -> int:
         disabled=args.no_stereo,
         fallback_depth_m=args.depth_fallback_m,
     )
+    realsense_replay = None
+    if args.use_realsense_depth:
+        if RealSenseDepthReplay is None:
+            raise SystemExit("RealSense replay requires scripts/realsense_depth_replay.py on PYTHONPATH")
+        session = args.caddy_session
+        if session is None and resolve_caddy_session is not None:
+            session = resolve_caddy_session()
+        realsense_replay = RealSenseDepthReplay(
+            session_dir=session,
+            replay_rate=args.replay_rate,
+        )
     stop_detector = StopSignDetector()
     lane_detector = LaneDetector()
     lane_controller = SunnypilotLaneCentering(
@@ -1729,6 +2124,15 @@ def main() -> int:
         i_limit=args.lane_i_limit,
         max_correction=args.lane_max_correction,
         heading_ff_gain=args.lane_heading_ff_gain,
+    )
+    route_stanley_controller = RouteStanleyController(
+        k_heading=args.route_stanley_k_heading,
+        k_cross_track=args.route_stanley_k_cross_track,
+        max_cross_track_m=args.route_stanley_max_cross_track_m,
+        soft_speed_mps=args.route_stanley_soft_speed_mps,
+        deadband_m=args.route_stanley_deadband_m,
+        max_correction=args.route_stanley_max_correction,
+        lowpass_tau_s=args.route_stanley_lowpass_tau_s,
     )
     yolo = YoloDetector(
         onnx_path=args.yolo_onnx,
@@ -1760,6 +2164,8 @@ def main() -> int:
             occupancy_stop_risk=args.uniad_occupancy_stop_risk,
             occupancy_emergency_risk=args.uniad_occupancy_emergency_risk,
             min_ttc_s=args.uniad_min_ttc_s,
+            motion_occupancy_radius_m=args.uniad_motion_occupancy_radius_m,
+            motion_occupancy_risk=args.uniad_motion_occupancy_risk,
         )
     )
     stop_sm = StopSignStateMachine(
@@ -1786,6 +2192,7 @@ def main() -> int:
         max_rate_deg_s=args.steer_rate_limit_deg_s,
         tau_s=args.steer_filter_tau_s,
     )
+    prev_steer_norm_cmd = 0.0
     yolo_hazard_debouncer = HazardDebouncer(
         trigger_frames=args.yolo_hazard_trigger_frames,
         release_frames=args.yolo_hazard_release_frames,
@@ -1850,6 +2257,15 @@ def main() -> int:
                 )
 
             left, _right, _depth, min_depth_m = stereo.grab()
+            depth_source = "stereo" if not args.no_stereo else "fallback"
+            bev_frame = None
+            if realsense_replay is not None:
+                rs_color, _rs_depth, rs_min, bev_frame = realsense_replay.grab(t0)
+                min_depth_m = rs_min
+                depth_source = "realsense"
+                if rs_color is not None:
+                    left = rs_color
+
             replay_frames: dict[str, np.ndarray] = {}
             for name, feed in video_feeds.items():
                 frame = feed.read()
@@ -1961,6 +2377,7 @@ def main() -> int:
             else:
                 stop_score = max(stop_score_heuristic, stop_score_yolo)
             goal_dist_m, heading_error_deg, route_done = route.guidance(fix)
+            route_crosstrack_m, route_seg_heading_deg = route.lateral_metrics(fix)
             loop_now_dt_s = max(1e-3, t0 - prev_loop_started)
             prev_loop_started = t0
             replay_rel_t = replay_gps.last_rel_t if replay_gps is not None else None
@@ -1975,6 +2392,24 @@ def main() -> int:
                 signals.steer_deg_meas = ctl_vals.get("steer_deg", 0.0)
                 signals.gas_frac_meas = clamp(ctl_vals.get("gas_frac", 0.0), 0.0, 1.0)
                 signals.brake_frac_meas = clamp(ctl_vals.get("brake_frac", 0.0), 0.0, 1.0)
+            steer_deg_meas = signals.steer_deg_meas
+            steer_meas_source = "none"
+            odrive_steer_deg: float | None = None
+            if steering is not None and not steering.dry_run:
+                odrive_steer_deg = steering.column_deg_estimate()
+            if args.steer_actuation_source == "replay":
+                if replay_control is not None:
+                    steer_meas_source = "replay"
+            elif args.steer_actuation_source == "odrive":
+                if odrive_steer_deg is not None:
+                    steer_deg_meas = odrive_steer_deg
+                    steer_meas_source = "odrive"
+            elif args.steer_actuation_source == "auto":
+                if odrive_steer_deg is not None:
+                    steer_deg_meas = odrive_steer_deg
+                    steer_meas_source = "odrive"
+                elif replay_control is not None:
+                    steer_meas_source = "replay"
             ego_speed_for_infer = signals.ego_speed_mps if replay_ego is not None else fix.speed_mps
 
             base_cmd = policy.infer(
@@ -1998,14 +2433,30 @@ def main() -> int:
                     if abs(heading_error_deg) >= args.lane_route_gate_deg:
                         route_weight = clamp(args.lane_route_weight_gated, 0.0, 1.0)
                     base_cmd.steer_norm = clamp(base_cmd.steer_norm * route_weight + lane_corr, -1.0, 1.0)
+                route_stanley_controller.reset()
+            elif args.lane_controller == "route_stanley":
+                lane_corr, lane_active = route_stanley_controller.update(
+                    heading_error_deg=heading_error_deg,
+                    cross_track_error_m=route_crosstrack_m,
+                    speed_mps=ego_speed_for_infer,
+                    dt_s=loop_dt,
+                    route_done=route_done,
+                )
+                if lane_active:
+                    policy_weight = clamp(args.route_stanley_policy_weight, 0.0, 1.0)
+                    base_cmd.steer_norm = clamp(base_cmd.steer_norm * policy_weight + lane_corr, -1.0, 1.0)
+                lane_controller.reset()
             elif lane.valid and lane.confidence >= args.lane_min_conf:
                 # Legacy blend mode for comparison/backwards compatibility.
                 lane_corr = 0.28 * lane.offset_norm
                 blended = 0.72 * base_cmd.steer_norm + 0.28 * lane.offset_norm
                 base_cmd.steer_norm = clamp(blended, -1.0, 1.0)
                 lane_active = True
+                lane_controller.reset()
+                route_stanley_controller.reset()
             else:
                 lane_controller.reset()
+                route_stanley_controller.reset()
             planner_input = PlannerInput(
                 heading_error_deg=heading_error_deg,
                 goal_distance_m=goal_dist_m,
@@ -2016,7 +2467,7 @@ def main() -> int:
                 lane_confidence=lane.confidence,
                 yaw_rate_rad_s=signals.yaw_rate_rad_s,
                 curvature_inv_m=signals.curvature_inv_m,
-                steer_deg_meas=signals.steer_deg_meas,
+                steer_deg_meas=steer_deg_meas,
                 gas_frac_meas=signals.gas_frac_meas,
                 brake_frac_meas=signals.brake_frac_meas,
                 fix_quality=fix.fix_quality,
@@ -2104,8 +2555,24 @@ def main() -> int:
             steer_limit_scale = clamp(1.0 - 0.45 * clamp(ego_speed_for_infer / 5.5, 0.0, 1.0), 0.45, 1.0)
             dynamic_steer_max_deg = args.steer_max_deg * steer_limit_scale
             target_steer_deg = clamp(cmd.steer_norm, -1.0, 1.0) * dynamic_steer_max_deg
+            steer_actuation_corr_deg = 0.0
+            if steer_meas_source != "none" and args.steer_actuation_kp > 0.0:
+                steer_err = target_steer_deg - steer_deg_meas
+                if abs(steer_err) >= args.steer_actuation_deadband_deg:
+                    steer_actuation_corr_deg = clamp(
+                        args.steer_actuation_kp * steer_err,
+                        -args.steer_actuation_max_corr_deg,
+                        args.steer_actuation_max_corr_deg,
+                    )
+                    target_steer_deg = clamp(
+                        target_steer_deg + steer_actuation_corr_deg,
+                        -dynamic_steer_max_deg,
+                        dynamic_steer_max_deg,
+                    )
             steer_deg = steer_filter.update(target_steer_deg, speed_mps=ego_speed_for_infer, dt_s=loop_now_dt_s)
             cmd.steer_norm = clamp(steer_deg / max(1e-3, args.steer_max_deg), -1.0, 1.0)
+            steer_norm_rate = (cmd.steer_norm - prev_steer_norm_cmd) / max(1e-3, loop_now_dt_s)
+            prev_steer_norm_cmd = cmd.steer_norm
             speed_norm = clamp(cmd.speed_mps / max(args.max_speed_mps, 1e-6), 0.0, 1.0)
             gas = speed_norm * gas_cap if cmd.brake_norm < 0.5 else 0.0
             brake = BRAKE_POT_MAX * cmd.brake_norm
@@ -2121,7 +2588,12 @@ def main() -> int:
                     break
             if steering is not None:
                 with hw_lock:
-                    steering.command_deg(steer_deg, lx=cmd.steer_norm, dlx_dt=0.0, dt_s=loop_dt)
+                    steering.command_deg(
+                        steer_deg,
+                        lx=cmd.steer_norm,
+                        dlx_dt=steer_norm_rate,
+                        dt_s=loop_now_dt_s,
+                    )
 
             need_vis = args.show or args.overlay_video_out is not None
             if need_vis and (lane_frame is not None or perception_frame is not None):
@@ -2130,13 +2602,28 @@ def main() -> int:
                 vis = vis_frame.copy()
                 cv2.putText(vis, f"wp={route.idx + 1}/{len(route.waypoints)}  d={goal_dist_m:5.1f}m", (16, 28),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.putText(vis, f"heading_err={heading_error_deg:+5.1f}deg  depth={min_depth_m:4.1f}m", (16, 56),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.putText(
+                    vis,
+                    f"heading_err={heading_error_deg:+5.1f}deg  depth[{depth_source}]={min_depth_m:4.1f}m",
+                    (16, 56),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+                if args.bev_inset and realsense_replay is not None and bev_frame is not None:
+                    panel = realsense_replay.render_bev_panel(bev_frame, size=min(220, vis.shape[0] - 20))
+                    if panel is not None:
+                        ph, pw = panel.shape[:2]
+                        x0 = max(0, vis.shape[1] - pw - 12)
+                        y0 = 12
+                        vis[y0 : y0 + ph, x0 : x0 + pw] = panel
                 cv2.putText(vis, f"stop[{args.stop_sign_source}]={stop_score:.2f} (h={stop_score_heuristic:.2f},y={stop_score_yolo:.2f})  state={stop_sm.state}", (16, 84),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
                 cv2.putText(vis, f"lane[{lane_source_name}] cam={lane.offset_norm:+.2f}/{lane.confidence:.2f} map={shadow_state.lane_offset_norm:+.2f}/{shadow_state.lane_confidence:.2f}", (16, 112),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.putText(vis, f"lane_ctl={args.lane_controller} active={int(lane_active)} corr={lane_corr:+.2f}", (16, 136),
+                cv2.putText(vis, f"lane_ctl={args.lane_controller} active={int(lane_active)} corr={lane_corr:+.2f} route_xt={route_crosstrack_m:+.2f}m", (16, 136),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 240, 200), 2, cv2.LINE_AA)
                 cv2.putText(vis, f"planner={planner_mode}/{planner_decision}", (16, 164),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.62, (200, 200, 255), 2, cv2.LINE_AA)
@@ -2144,9 +2631,19 @@ def main() -> int:
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 255), 2, cv2.LINE_AA)
                 cv2.putText(vis, f"hazard src={args.hazard_source} yolo={int(yolo_hazard)} raw={int(yolo_hazard_raw)} score={yolo_hazard_score_max:.2f} uniad={int(uniad_hazard)} active={int(hazard_stop)}", (16, 212),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 220, 255), 2, cv2.LINE_AA)
-                cv2.putText(vis, f"cmd steer={steer_deg:+5.1f}deg  gas={gas:.2f}  brake={brake:.2f}", (16, 236),
+                cv2.putText(
+                    vis,
+                    f"cmd steer={steer_deg:+5.1f}deg tgt={target_steer_deg:+5.1f} meas[{steer_meas_source}]={steer_deg_meas:+5.1f} corr={steer_actuation_corr_deg:+4.1f}",
+                    (16, 236),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.58,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(vis, f"gas={gas:.2f}  brake={brake:.2f}", (16, 260),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.putText(vis, f"safety={reason}", (16, 264),
+                cv2.putText(vis, f"safety={reason}", (16, 288),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (120, 255, 120), 2, cv2.LINE_AA)
                 draw_predicted_trajectory(
                     vis,
@@ -2231,13 +2728,13 @@ def main() -> int:
                     f"[loop] wp={route.idx + 1}/{len(route.waypoints)} "
                     f"d={goal_dist_m:5.1f}m err={heading_error_deg:+5.1f}deg "
                     f"depth={min_depth_m:4.1f}m stop[{args.stop_sign_source}]={stop_score:.2f}/{stop_sm.state} "
-                    f"replay(t={0.0 if replay_rel_t is None else replay_rel_t:5.2f}s,ego_v={ego_speed_for_infer:3.2f},yr={signals.yaw_rate_rad_s:+.3f},k={signals.curvature_inv_m:+.3f},steer={signals.steer_deg_meas:+.1f}) "
+                    f"replay(t={0.0 if replay_rel_t is None else replay_rel_t:5.2f}s,ego_v={ego_speed_for_infer:3.2f},yr={signals.yaw_rate_rad_s:+.3f},k={signals.curvature_inv_m:+.3f},steer[{steer_meas_source}]={steer_deg_meas:+.1f}) "
                     f"lane(src={lane_source_name},off={lane.offset_norm:+.2f},c={lane.confidence:.2f}) "
-                    f"lane_ctl({args.lane_controller},active={int(lane_active)},corr={lane_corr:+.2f}) "
+                    f"lane_ctl({args.lane_controller},active={int(lane_active)},corr={lane_corr:+.2f},route_xt={route_crosstrack_m:+.2f}m) "
                     f"haz(src={args.hazard_source},yolo={int(yolo_hazard)},raw={int(yolo_hazard_raw)},score={yolo_hazard_score_max:.2f},uniad={int(uniad_hazard)},active={int(hazard_stop)}) "
                     f"planner(mode={planner_mode},decision={planner_decision},shadow={shadow_out.health_reason},"
                     f"c={shadow_out.confidence:.2f},lat={shadow_out.latency_ms:.1f}ms,stop_risk={shadow_state.stop_risk:.2f},ttc={shadow_state.occupancy_ttc_s:.1f}) "
-                    f"cmd(v={cmd.speed_mps:3.1f}mps, steer={steer_deg:+5.1f}deg, brake={cmd.brake_norm:.2f}) "
+                    f"cmd(v={cmd.speed_mps:3.1f}mps, steer={steer_deg:+5.1f}deg,tgt={target_steer_deg:+5.1f},corr={steer_actuation_corr_deg:+4.1f}, brake={cmd.brake_norm:.2f}) "
                     f"safety={reason}"
                 )
 
@@ -2251,6 +2748,8 @@ def main() -> int:
                     "waypoint_total": len(route.waypoints),
                     "goal_distance_m": goal_dist_m,
                     "heading_error_deg": heading_error_deg,
+                    "route_cross_track_m": route_crosstrack_m,
+                    "route_seg_heading_deg": route_seg_heading_deg,
                     "route_done": route_done,
                     "replay_rel_t": replay_rel_t,
                     "gps_fix_quality": fix.fix_quality,
@@ -2259,7 +2758,8 @@ def main() -> int:
                     "ego_speed_mps_infer": ego_speed_for_infer,
                     "ego_yaw_rate_rad_s": signals.yaw_rate_rad_s,
                     "ego_curvature_inv_m": signals.curvature_inv_m,
-                    "control_steer_deg_meas": signals.steer_deg_meas,
+                    "control_steer_deg_meas": steer_deg_meas,
+                    "control_steer_source": steer_meas_source,
                     "control_gas_frac_meas": signals.gas_frac_meas,
                     "control_brake_frac_meas": signals.brake_frac_meas,
                     "lane_source": lane_source_name,
@@ -2276,6 +2776,10 @@ def main() -> int:
                     "stop_state": stop_sm.state,
                     "must_stop_for_sign": must_stop_for_sign,
                     "min_depth_m": min_depth_m,
+                    "depth_source": depth_source,
+                    "bev_corridor_min_m": (
+                        bev_frame.corridor_min_depth_m() if bev_frame is not None else None
+                    ),
                     "yolo_total_dets": yolo_total_dets,
                     "yolo_hazard": yolo_hazard,
                     "yolo_hazard_raw": yolo_hazard_raw,
@@ -2297,11 +2801,16 @@ def main() -> int:
                     "planner_track_confidence": shadow_state.track_confidence,
                     "planner_map_confidence": shadow_state.map_confidence,
                     "planner_motion_confidence": shadow_state.motion_confidence,
+                    "planner_motion_occ_max": shadow_state.details.get("motion_occ_max", 0.0),
                     "planner_occupancy_confidence": shadow_state.occupancy_confidence,
                     "planner_turn_confidence": shadow_state.turn_confidence,
                     "cmd_speed_mps": cmd.speed_mps,
                     "cmd_steer_norm": cmd.steer_norm,
                     "cmd_steer_deg": steer_deg,
+                    "cmd_steer_deg_target": target_steer_deg,
+                    "cmd_steer_actuation_corr_deg": steer_actuation_corr_deg,
+                    "cmd_steer_norm_rate": steer_norm_rate,
+                    "cmd_steer_dynamic_max_deg": dynamic_steer_max_deg,
                     "cmd_brake_norm": cmd.brake_norm,
                     "cmd_gas_pot": gas,
                     "cmd_brake_pot": brake,
@@ -2331,6 +2840,8 @@ def main() -> int:
         if steering is not None:
             steering.stop()
         stereo.close()
+        if realsense_replay is not None:
+            realsense_replay.close()
         for feed in video_feeds.values():
             feed.close()
         if gps is not None:

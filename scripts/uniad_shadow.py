@@ -48,6 +48,8 @@ class UniADRuntimeConfig:
     occupancy_stop_risk: float = 0.70
     occupancy_emergency_risk: float = 0.86
     min_ttc_s: float = 2.0
+    motion_occupancy_radius_m: float = 0.9
+    motion_occupancy_risk: float = 0.74
 
 
 @dataclass(slots=True)
@@ -319,6 +321,71 @@ class UniADShadowPlanner:
             arr = 1.0 / (1.0 + np.exp(-arr))
         return np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
 
+    def _motion_to_occupancy(
+        self,
+        tensor: np.ndarray | None,
+        occ_shape: tuple[int, int, int] | None,
+    ) -> np.ndarray | None:
+        if tensor is None:
+            return None
+        arr = np.asarray(tensor, dtype=np.float32)
+        arr = np.squeeze(arr)
+        if arr.size == 0:
+            return None
+        if arr.ndim == 4 and arr.shape[-1] == 2:
+            arr = arr[0]
+        elif arr.ndim == 3 and arr.shape[-1] == 2:
+            pass
+        elif arr.ndim == 2 and arr.shape[-1] == 2:
+            arr = arr[None, ...]
+        else:
+            flat = arr.reshape(-1)
+            if flat.size < 2:
+                return None
+            pair_count = flat.size // 2
+            steps = min(max(1, self.config.horizon_steps), pair_count)
+            arr = flat[: steps * 2].reshape(1, steps, 2)
+
+        if occ_shape is None:
+            horizon = max(self.config.horizon_steps, arr.shape[1])
+            occ_shape = (horizon, 80, 80)
+        horizon, h, w = occ_shape
+        out = np.zeros((horizon, h, w), dtype=np.float32)
+        cx = w // 2
+        cy = h - 1
+        cell = max(1e-3, self.config.occupancy_cell_m)
+        radius_px = max(1, int(round(self.config.motion_occupancy_radius_m / cell)))
+        for agent in arr:
+            if agent.ndim != 2 or agent.shape[1] != 2:
+                continue
+            for step, pt in enumerate(agent[:horizon]):
+                if not np.all(np.isfinite(pt)):
+                    continue
+                lat_m = float(pt[0])
+                fwd_m = float(pt[1])
+                if fwd_m <= 0.0:
+                    continue
+                gx = int(round(cx + lat_m / cell))
+                gy = int(round(cy - fwd_m / cell))
+                if gx < 0 or gx >= w or gy < 0 or gy >= h:
+                    continue
+                risk = _clamp(self.config.motion_occupancy_risk - 0.04 * step, 0.2, 1.0)
+                cv2.circle(out[step], (gx, gy), radius_px, float(risk), -1, cv2.LINE_AA)
+        return out if np.any(out > 0.0) else None
+
+    def _combine_occupancy_with_motion(
+        self,
+        occ: np.ndarray | None,
+        motion_tensor: np.ndarray | None,
+    ) -> tuple[np.ndarray | None, float]:
+        motion_occ = self._motion_to_occupancy(motion_tensor, None if occ is None else occ.shape)
+        motion_max = 0.0 if motion_occ is None else float(np.max(motion_occ))
+        if occ is None:
+            return motion_occ, motion_max
+        if motion_occ is None:
+            return occ, motion_max
+        return np.maximum(occ, motion_occ), motion_max
+
     def _occupancy_cost(self, traj_xy: np.ndarray, occ: np.ndarray) -> float:
         horizon, h, w = occ.shape
         cx = w // 2
@@ -512,6 +579,7 @@ class UniADShadowPlanner:
 
                 base_traj = self._parse_waypoints(plan_tensor, sample)
                 occ_grid = self._normalize_occupancy(occ_tensor)
+                occ_grid, motion_occ_max = self._combine_occupancy_with_motion(occ_grid, motion_tensor)
                 refined_traj, occ_path_cost = self._refine_trajectory_with_occupancy(base_traj, occ_grid)
                 stop_risk, ttc_s = self._occupancy_stop_metrics(occ_grid)
 
@@ -536,6 +604,7 @@ class UniADShadowPlanner:
                 details = {
                     "plan_tensor_rank": float(0 if plan_tensor is None else np.asarray(plan_tensor).ndim),
                     "occ_path_cost": float(occ_path_cost),
+                    "motion_occ_max": float(motion_occ_max),
                     "waypoint_count": float(refined_traj.shape[0]),
                 }
         except Exception as exc:

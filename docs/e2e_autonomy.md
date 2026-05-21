@@ -106,6 +106,7 @@ Paper-oriented full-stack options:
 - `--uniad-input-width`, `--uniad-input-height` for multi-camera tensor preprocessing.
 - `--uniad-horizon-steps` for planner horizon handling.
 - `--uniad-occupancy-cell-m`, `--uniad-occupancy-stop-risk`, `--uniad-occupancy-emergency-risk`, `--uniad-min-ttc-s` for occupancy-based collision gating.
+- `--uniad-motion-occupancy-radius-m`, `--uniad-motion-occupancy-risk` for rasterizing motion forecasts into future occupancy.
 - `--stop-sign-source off|heuristic|yolo|hybrid` to control stop-sign trigger source.
 - `--yolo-hazard-risk-thresh`, `--yolo-hazard-trigger-frames`, `--yolo-hazard-release-frames`, `--yolo-hazard-cameras` for robust YOLO hazard debouncing.
 - `--steer-rate-limit-deg-s`, `--steer-filter-tau-s` for lane-centering command smoothing (helps reduce extreme steering snaps).
@@ -118,8 +119,10 @@ When your ONNX exposes task-group outputs, runtime parses:
 - occupancy (`occ*`, `occupancy*`)
 - planning (`plan*`, `waypoint*`, `trajectory*`)
 
-The planner command is generated from occupancy-refined trajectory, then still
-passed through deterministic `SafetySupervisor`.
+The planner command is generated from occupancy-refined trajectory. When motion
+outputs are present, their future agent trajectories are rasterized into the
+same occupancy grid before trajectory scoring and TTC checks, then the final
+command still passes through deterministic `SafetySupervisor`.
 
 ## KPI Baseline + Benchmark
 
