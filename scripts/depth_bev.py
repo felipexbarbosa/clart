@@ -305,16 +305,158 @@ class PredDetection:
 
 
 def median_depth_in_box(depth_m: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> float:
+    z, _, _ = depth_at_detection_foot(depth_m, x1, y1, x2, y2)
+    return z
+
+
+def depth_at_detection_foot(
+    depth_m: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    foot_frac: float = 0.28,
+    center_frac: float = 0.42,
+    percentile: float = 12.0,
+    min_z: float = 0.35,
+    max_z: float = 40.0,
+) -> tuple[float, float, float]:
+    """Robust metric depth at the object foot (lower-center bbox patch).
+
+    Returns ``(z_m, foot_u, foot_v)`` for pinhole unprojection. Uses a low
+    percentile in the foot patch to approximate nearest visible surface.
+    """
     h, w = depth_m.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w, x2), min(h, y2)
     if x2 <= x1 or y2 <= y1:
-        return 0.0
-    roi = depth_m[y1:y2, x1:x2]
-    valid = roi[(roi > 0.35) & (roi < 40.0) & np.isfinite(roi)]
+        return 0.0, 0.0, 0.0
+
+    bw = x2 - x1
+    bh = max(1, y2 - y1)
+    foot_h = max(2, int(bh * foot_frac))
+    cx1 = int(x1 + (1.0 - center_frac) * 0.5 * bw)
+    cx2 = int(x2 - (1.0 - center_frac) * 0.5 * bw)
+    fy1 = max(y1, y2 - foot_h)
+    roi = depth_m[fy1:y2, cx1:cx2]
+    valid = roi[(roi >= min_z) & (roi <= max_z) & np.isfinite(roi)]
     if valid.size == 0:
-        return 0.0
-    return float(np.median(valid))
+        return 0.0, 0.0, 0.0
+
+    z = float(np.percentile(valid, percentile))
+    foot_u = 0.5 * (cx1 + cx2)
+    foot_v = y2 - 0.5 * foot_h
+    return z, foot_u, foot_v
+
+
+def detection_range_m(d: PredDetection) -> float | None:
+    """Best ego-range estimate for overlay / logging (forward preferred)."""
+    if d.forward_m > 0.5:
+        return d.forward_m
+    if d.depth_m > 0.35:
+        return d.depth_m
+    return None
+
+
+def infer_yolo_detections(
+    model,
+    frame_bgr: np.ndarray,
+    *,
+    imgsz: int = 640,
+    conf: float = 0.25,
+    iou: float = 0.45,
+) -> list[PredDetection]:
+    """Run YOLO on a BGR frame; returns all COCO classes above confidence."""
+    result = model.predict(frame_bgr, imgsz=imgsz, conf=conf, iou=iou, verbose=False)[0]
+    if result.boxes is None or len(result.boxes) == 0:
+        return []
+    names = result.names or {}
+    dets: list[PredDetection] = []
+    for box, score, cls_id in zip(
+        result.boxes.xyxy.cpu().numpy(),
+        result.boxes.conf.cpu().numpy(),
+        result.boxes.cls.cpu().numpy(),
+    ):
+        x1, y1, x2, y2 = [int(v) for v in box]
+        cid = int(cls_id)
+        dets.append(
+            PredDetection(
+                cls_id=cid,
+                conf=float(score),
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
+                name=str(names.get(cid, cid)),
+            )
+        )
+    return dets
+
+
+def enrich_detections_metric(
+    dets: list[PredDetection],
+    *,
+    depth_m: np.ndarray | None = None,
+    splat: DepthBevSplat | None = None,
+    calib: dict | None = None,
+    image_shape: tuple[int, int] | None = None,
+) -> list[PredDetection]:
+    """Attach metric distance to every detection (depth ROI, else ground-plane calib)."""
+    ground_fn = None
+    if calib is not None and image_shape is not None:
+        try:
+            import sys
+            from pathlib import Path
+
+            seg_root = Path(__file__).resolve().parent.parent.parent / "drive-by-segmentation"
+            if str(seg_root) not in sys.path:
+                sys.path.insert(0, str(seg_root))
+            from bev_geometry import image_pixel_to_ground_m
+
+            ground_fn = image_pixel_to_ground_m
+        except Exception:
+            ground_fn = None
+
+    out: list[PredDetection] = []
+    for d in dets:
+        z = 0.0
+        fwd = 0.0
+        left = 0.0
+        if depth_m is not None:
+            z, foot_u, foot_v = depth_at_detection_foot(depth_m, d.x1, d.y1, d.x2, d.y2)
+            if z > 0.0 and splat is not None:
+                pts_cam = splat.unproject_cam(
+                    np.array([foot_u], dtype=np.float32),
+                    np.array([foot_v], dtype=np.float32),
+                    np.array([z], dtype=np.float32),
+                )
+                pts_ego = splat.cam_to_ego(pts_cam)[0]
+                fwd = float(pts_ego[0])
+                left = float(pts_ego[1])
+        elif ground_fn is not None and image_shape is not None:
+            foot_x = 0.5 * (d.x1 + d.x2)
+            foot_y = float(d.y2)
+            ground = ground_fn(foot_x, foot_y, image_shape, calib)
+            if ground is not None:
+                fwd, left = ground
+                z = math.hypot(fwd, left)
+
+        out.append(
+            PredDetection(
+                cls_id=d.cls_id,
+                conf=d.conf,
+                x1=d.x1,
+                y1=d.y1,
+                x2=d.x2,
+                y2=d.y2,
+                name=d.name,
+                depth_m=z,
+                forward_m=fwd,
+                left_m=left,
+            )
+        )
+    return out
 
 
 def enrich_detections(
@@ -324,14 +466,12 @@ def enrich_detections(
 ) -> list[PredDetection]:
     out: list[PredDetection] = []
     for d in dets:
-        z = median_depth_in_box(depth_m, d.x1, d.y1, d.x2, d.y2)
+        z, foot_u, foot_v = depth_at_detection_foot(depth_m, d.x1, d.y1, d.x2, d.y2)
         if z <= 0.0:
             continue
-        u = 0.5 * (d.x1 + d.x2)
-        v = 0.5 * (d.y1 + d.y2)
         pts_cam = splat.unproject_cam(
-            np.array([u], dtype=np.float32),
-            np.array([v], dtype=np.float32),
+            np.array([foot_u], dtype=np.float32),
+            np.array([foot_v], dtype=np.float32),
             np.array([z], dtype=np.float32),
         )
         pts_ego = splat.cam_to_ego(pts_cam)[0]
@@ -357,7 +497,9 @@ def draw_yolo_on_color(frame_bgr: np.ndarray, dets: list[PredDetection]) -> np.n
     for d in dets:
         color = PRED_COLORS.get(d.cls_id, (180, 180, 180))
         cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, 2)
-        label = f"{d.name or d.cls_id} {d.conf:.2f} {d.depth_m:.1f}m"
+        dist = detection_range_m(d)
+        dist_txt = f"{dist:.2f}m" if dist is not None else "?"
+        label = f"{d.name or d.cls_id} {d.conf:.2f} {dist_txt}"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
         cv2.rectangle(out, (d.x1, max(0, d.y1 - th - 6)), (d.x1 + tw + 4, d.y1), color, -1)
         cv2.putText(out, label, (d.x1 + 2, d.y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)

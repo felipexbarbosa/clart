@@ -50,6 +50,7 @@ from ultralytics import YOLO
 
 from autonomy_interfaces import CANONICAL_RUNTIME_STACK, PlannerInput, PlannerMode, PlannerOutput
 from autonomy_telemetry import TelemetryLogger
+from depth_bev import PredDetection, draw_yolo_on_color, enrich_detections_metric
 from uniad_shadow import UniADRuntimeConfig, UniADShadowPlanner
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1834,6 +1835,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--prefer-fp16", action="store_true", help="Use FP16 planner input tensors when possible.")
     ap.add_argument("--yolo-onnx", type=Path, default=None, help="Optional YOLO ONNX model for object detection.")
     ap.add_argument(
+        "--yolo-objects",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When YOLO is loaded, draw all detected objects with distance on the preview.",
+    )
+    ap.add_argument(
         "--hazard-source",
         choices=("uniad", "yolo", "hybrid"),
         default="uniad",
@@ -2256,13 +2263,16 @@ def main() -> int:
                     timestamp_s=t0,
                 )
 
-            left, _right, _depth, min_depth_m = stereo.grab()
+            left, _right, stereo_depth, min_depth_m = stereo.grab()
             depth_source = "stereo" if not args.no_stereo else "fallback"
+            perception_depth_m: np.ndarray | None = stereo_depth
             bev_frame = None
             if realsense_replay is not None:
-                rs_color, _rs_depth, rs_min, bev_frame = realsense_replay.grab(t0)
+                rs_color, rs_depth, rs_min, bev_frame = realsense_replay.grab(t0)
                 min_depth_m = rs_min
                 depth_source = "realsense"
+                if rs_depth is not None:
+                    perception_depth_m = rs_depth
                 if rs_color is not None:
                     left = rs_color
 
@@ -2307,12 +2317,17 @@ def main() -> int:
                     lane_frame = perception_frame
             lane = lane_detector.infer(lane_frame)
             primary_yolo_dets: list[YoloDetection] = []
+            object_dets: list[PredDetection] = []
             yolo_total_dets = 0
             yolo_hazard_score_max = 0.0
             yolo_hazard_raw = False
             yolo_hazard = False
             need_yolo = args.hazard_source in ("yolo", "hybrid") or args.stop_sign_source in ("yolo", "hybrid")
-            if need_yolo:
+            need_vis = args.show or args.overlay_video_out is not None
+            run_yolo = yolo.enabled and perception_frame is not None and (
+                need_yolo or (args.yolo_objects and need_vis)
+            )
+            if run_yolo:
                 primary_yolo_dets = yolo.infer(perception_frame)
                 yolo_total_dets = len(primary_yolo_dets)
                 if perception_frame is not None:
@@ -2367,6 +2382,27 @@ def main() -> int:
                         )
                 yolo_hazard_raw = yolo_hazard_score_max >= args.yolo_hazard_risk_thresh
                 yolo_hazard = yolo_hazard_debouncer.update(yolo_hazard_raw)
+
+            if run_yolo and args.yolo_objects and perception_frame is not None:
+                yolo_names = getattr(yolo.model, "names", None) if yolo.model is not None else None
+                raw_objects = [
+                    PredDetection(
+                        cls_id=d.cls_id,
+                        conf=d.conf,
+                        x1=d.x1,
+                        y1=d.y1,
+                        x2=d.x2,
+                        y2=d.y2,
+                        name=str((yolo_names or {}).get(d.cls_id, d.cls_id)),
+                    )
+                    for d in primary_yolo_dets
+                ]
+                rs_splat = realsense_replay._splat if realsense_replay is not None else None
+                object_dets = enrich_detections_metric(
+                    raw_objects,
+                    depth_m=perception_depth_m,
+                    splat=rs_splat,
+                )
 
             if args.stop_sign_source == "off":
                 stop_score = 0.0
@@ -2595,7 +2631,6 @@ def main() -> int:
                         dt_s=loop_now_dt_s,
                     )
 
-            need_vis = args.show or args.overlay_video_out is not None
             if need_vis and (lane_frame is not None or perception_frame is not None):
                 vis_frame = lane_frame if lane_frame is not None else perception_frame
                 assert vis_frame is not None
@@ -2677,7 +2712,9 @@ def main() -> int:
                         ccol = (20, 220, 20) if lane.valid else (60, 160, 220)
                         cv2.line(vis, (lane.lane_center_x, y0_lane), (lane.lane_center_x, vh - 1), ccol, 3)
 
-                if vis_frame is perception_frame:
+                if object_dets and vis_frame is perception_frame:
+                    vis = draw_yolo_on_color(vis, object_dets)
+                elif vis_frame is perception_frame:
                     for d in primary_yolo_dets[:12]:
                         cv2.rectangle(vis, (d.x1, d.y1), (d.x2, d.y2), (80, 240, 80), 2)
                         cv2.putText(
